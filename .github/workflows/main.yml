@@ -1,4 +1,3 @@
-
 name: Demo Docker CI-CD
 
 on:
@@ -20,98 +19,95 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Checkout Code
+      # 1. Checkout source code
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      # 2. AWS OIDC Authentication
+      # TEMPORARY: print OIDC claims so you can compare `sub` with the IAM trust policy.
+      # Remove this step once the role assumption works.
+      - name: Debug OIDC claims
+        run: |
+          TOKEN=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          PAYLOAD=$(echo "$TOKEN" | cut -d. -f2 | tr '_-' '/+')
+          while [ $(( ${#PAYLOAD} % 4 )) -ne 0 ]; do PAYLOAD="${PAYLOAD}="; done
+          echo "$PAYLOAD" | base64 -d | jq '{sub, aud, repository, ref, event_name}'
+
+      # 2. Authenticate with AWS using OIDC
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
+          # To rule out a bad secret, temporarily hardcode:
+          # role-to-assume: arn:aws:iam::977133950924:role/GitHub-Demo-OIDC-Role
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: us-east-1
+          aws-region: ${{ env.AWS_REGION }}
           audience: sts.amazonaws.com
 
-      # 3. Verify AWS Identity
+      # 3. Verify AWS connection
       - name: Verify AWS Identity
         run: |
           aws sts get-caller-identity
 
-      # 4. Get AWS Account ID
-      - name: Get AWS Account ID
-        id: account
-        run: |
-          echo "account_id=$(aws sts get-caller-identity --query Account --output text)" >> $GITHUB_OUTPUT
-
-      # 5. Generate ECR Registry URL
-      - name: Set ECR Registry
-        run: |
-          echo "ECR_REGISTRY=${{ steps.account.outputs.account_id }}.dkr.ecr.${AWS_REGION}.amazonaws.com" >> $GITHUB_ENV
-
-      # 6. Login to Amazon ECR
+      # 4. Login to Amazon ECR
       - name: Login to Amazon ECR
+        id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      # 7. Build Docker Image
+      # 5. Build Docker image
       - name: Build Docker Image
         run: |
           docker build -t $ECR_REPOSITORY:${{ github.sha }} .
 
-      # 8. Tag Docker Image
+      # 6. Tag Docker image
       - name: Tag Docker Image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
         run: |
           docker tag \
             $ECR_REPOSITORY:${{ github.sha }} \
             $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
 
-      # 9. Push Docker Image
+      # 7. Push image to ECR
       - name: Push Docker Image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
         run: |
           docker push \
             $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
 
-      # 10. Deploy to EC2
+      # 8. Deploy to EC2
       - name: Deploy to EC2
         uses: appleboy/ssh-action@v1.2.0
         env:
           AWS_REGION: us-east-1
-          ECR_REGISTRY: ${{ env.ECR_REGISTRY }}
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           ECR_REPOSITORY: demo
           IMAGE_TAG: ${{ github.sha }}
-
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
           envs: AWS_REGION,ECR_REGISTRY,ECR_REPOSITORY,IMAGE_TAG
-
           script: |
             set -e
-
-            # Login to ECR using EC2 IAM Role
+            # Login to ECR
             aws ecr get-login-password \
               --region "$AWS_REGION" | \
               sudo docker login \
               --username AWS \
               --password-stdin "$ECR_REGISTRY"
-
-            # Pull Docker Image
+            # Pull latest image
             sudo docker pull \
               "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-
             # Stop old container
             sudo docker stop demo-container || true
+            # Remove old container
             sudo docker rm demo-container || true
-
-            # Start new container
+            # Run new container
             sudo docker run -d \
               --name demo-container \
               --restart unless-stopped \
               -p 4000:4000 \
               "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-
             # Verify deployment
             sudo docker ps
-
-            # Cleanup
-            sudo docker image prune -f
