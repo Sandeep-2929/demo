@@ -5,7 +5,6 @@ on:
   push:
     branches:
       - main
-
   workflow_dispatch:
 
 permissions:
@@ -21,59 +20,62 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-
-      # 1. Checkout GitHub source code
+      # 1. Checkout Code
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      # 2. Authenticate AWS using OIDC
+      # 2. AWS OIDC Authentication
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::977133950924:role/GitHub-Demo-OIDC-Role
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: us-east-1
           audience: sts.amazonaws.com
 
-      # 3. Verify AWS authentication
+      # 3. Verify AWS Identity
       - name: Verify AWS Identity
         run: |
           aws sts get-caller-identity
 
-      # 4. Login to Amazon ECR
+      # 4. Get AWS Account ID
+      - name: Get AWS Account ID
+        id: account
+        run: |
+          echo "account_id=$(aws sts get-caller-identity --query Account --output text)" >> $GITHUB_OUTPUT
+
+      # 5. Generate ECR Registry URL
+      - name: Set ECR Registry
+        run: |
+          echo "ECR_REGISTRY=${{ steps.account.outputs.account_id }}.dkr.ecr.${AWS_REGION}.amazonaws.com" >> $GITHUB_ENV
+
+      # 6. Login to Amazon ECR
       - name: Login to Amazon ECR
-        id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      # 5. Build Docker image
+      # 7. Build Docker Image
       - name: Build Docker Image
         run: |
-          docker build \
-            -t $ECR_REPOSITORY:${{ github.sha }} .
+          docker build -t $ECR_REPOSITORY:${{ github.sha }} .
 
-      # 6. Tag Docker image
+      # 8. Tag Docker Image
       - name: Tag Docker Image
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
         run: |
           docker tag \
             $ECR_REPOSITORY:${{ github.sha }} \
             $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
 
-      # 7. Push Docker image to ECR
+      # 9. Push Docker Image
       - name: Push Docker Image
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
         run: |
           docker push \
             $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
 
-      # 8. Deploy Docker image to EC2
+      # 10. Deploy to EC2
       - name: Deploy to EC2
         uses: appleboy/ssh-action@v1.2.0
-
         env:
           AWS_REGION: us-east-1
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REGISTRY: ${{ env.ECR_REGISTRY }}
           ECR_REPOSITORY: demo
           IMAGE_TAG: ${{ github.sha }}
 
@@ -81,41 +83,35 @@ jobs:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
-
           envs: AWS_REGION,ECR_REGISTRY,ECR_REPOSITORY,IMAGE_TAG
 
           script: |
             set -e
 
-            echo "Logging in to Amazon ECR..."
-
+            # Login to ECR using EC2 IAM Role
             aws ecr get-login-password \
               --region "$AWS_REGION" | \
               sudo docker login \
               --username AWS \
               --password-stdin "$ECR_REGISTRY"
 
-            echo "Pulling Docker image..."
-
+            # Pull Docker Image
             sudo docker pull \
               "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
 
-            echo "Stopping old container..."
-
+            # Stop old container
             sudo docker stop demo-container || true
-
             sudo docker rm demo-container || true
 
-            echo "Starting new container..."
-
+            # Start new container
             sudo docker run -d \
               --name demo-container \
               --restart unless-stopped \
               -p 4000:4000 \
               "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
 
-            echo "Checking deployment..."
-
+            # Verify deployment
             sudo docker ps
 
-            echo "Deployment completed successfully!"
+            # Cleanup
+            sudo docker image prune -f
