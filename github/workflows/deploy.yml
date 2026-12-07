@@ -110,4 +110,4 @@ jobs:
           REMOTE
 
       - name: Deployment Completed
-        run: echo "DryChilli frontend deployed successfully!"
+        run: echo "Demo deployed successfully!"
