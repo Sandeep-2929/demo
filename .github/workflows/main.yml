@@ -28,6 +28,8 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: us-east-1
+          audience: sts.amazonaws.com
+          role-session-name: GitHubActionsDemo
 
       # 3. Verify AWS Connection
       - name: Verify AWS Identity
@@ -41,14 +43,15 @@ jobs:
       # 5. Build Docker Image
       - name: Build Docker Image
         run: |
-          docker build -t ${{ secrets.ECR_REPOSITORY }}:${{ github.sha }} .
+          docker build \
+            -t ${{ secrets.ECR_REGISTRY }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }} .
 
       # 6. Tag Docker Image
       - name: Tag Docker Image
         run: |
           docker tag \
-            ${{ secrets.ECR_REPOSITORY }}:${{ github.sha }} \
-            ${{ secrets.ECR_REGISTRY }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
+            ${{ secrets.ECR_REGISTRY }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }} \
+            ${{ secrets.ECR_REGISTRY }}/${{ secrets.ECR_REPOSITORY }}:latest
 
       # 7. Push Docker Image to ECR
       - name: Push Docker Image
@@ -56,9 +59,13 @@ jobs:
           docker push \
             ${{ secrets.ECR_REGISTRY }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
 
+          docker push \
+            ${{ secrets.ECR_REGISTRY }}/${{ secrets.ECR_REPOSITORY }}:latest
+
       # 8. Deploy Docker Image to EC2
       - name: Deploy to EC2
         uses: appleboy/ssh-action@v1.2.0
+
         env:
           AWS_REGION: us-east-1
           ECR_REGISTRY: ${{ secrets.ECR_REGISTRY }}
@@ -71,36 +78,37 @@ jobs:
           key: ${{ secrets.EC2_SSH_KEY }}
 
           envs: AWS_REGION,ECR_REGISTRY,ECR_REPOSITORY,IMAGE_TAG
+          script_stop: true
 
           script: |
             set -e
 
-            # Login to ECR using EC2 IAM Role
-            aws ecr get-login-password --region "$AWS_REGION" | \
+            # 1. Login to Amazon ECR
+            aws ecr get-login-password \
+              --region "$AWS_REGION" | \
               sudo docker login \
               --username AWS \
               --password-stdin "$ECR_REGISTRY"
 
-            # Pull Docker Image
+            # 2. Pull Latest Application Image
             sudo docker pull \
               "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
 
-            # Stop Existing Container
+            # 3. Stop Existing Container
             sudo docker stop demo-container || true
 
-            # Remove Existing Container
+            # 4. Remove Existing Container
             sudo docker rm demo-container || true
 
-            # Run New Container
+            # 5. Run New Container
             sudo docker run -d \
               --name demo-container \
               --restart unless-stopped \
               -p 4000:4000 \
               "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
 
-            # Check Running Container
+            # 6. Verify Container
             sudo docker ps
 
-            # Clean Unused Images
+            # 7. Clean Unused Docker Images
             sudo docker image prune -f
-
