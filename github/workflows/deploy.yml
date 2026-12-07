@@ -1,0 +1,113 @@
+name: Demo CI-CD
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build-and-deploy:
+    name: Build, Push and Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Checkout source code
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Temporary: prints the OIDC subject. Remove once AWS login works.
+      - name: Show OIDC subject
+        run: |
+          curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" |
+          python3 -c "import sys,json,base64; p=json.load(sys.stdin)['value'].split('.')[1]; c=json.loads(base64.urlsafe_b64decode(p+'=='*2)); print('sub:', c['sub'])"
+
+      # 2. Configure AWS using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # 3. Login to Amazon ECR
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # 4. Build Docker image
+      - name: Build Docker Image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -f Dockerfile -t "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" .
+
+      # 5. Push Docker image to ECR
+      - name: Push Docker Image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker push "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+      # 6. Deploy Docker image to EC2
+      - name: Deploy to EC2
+        env:
+          EC2_HOST: ${{ vars.EC2_HOST }}
+          EC2_USER: ${{ vars.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
+          CONTAINER_NAME: ${{ vars.CONTAINER_NAME }}
+          HOST_PORT: ${{ vars.HOST_PORT }}
+          CONTAINER_PORT: ${{ vars.CONTAINER_PORT }}
+        run: |
+          set -e
+          EC2_HOST="$(echo "$EC2_HOST" | xargs)"
+          EC2_USER="$(echo "$EC2_USER" | xargs)"
+          echo "Deploying to $EC2_USER@$EC2_HOST"
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+
+          ssh -i ~/.ssh/ec2_key \
+            -o StrictHostKeyChecking=accept-new \
+            "$EC2_USER@$EC2_HOST" \
+            "bash -s -- '$AWS_REGION' '$AWS_ACCOUNT_ID' '$ECR_REPOSITORY' '$IMAGE_TAG' '$CONTAINER_NAME' '$HOST_PORT' '$CONTAINER_PORT'" <<'REMOTE'
+          set -eo pipefail
+          AWS_REGION="$1"
+          AWS_ACCOUNT_ID="$2"
+          ECR_REPOSITORY="$3"
+          IMAGE_TAG="$4"
+          CONTAINER_NAME="$5"
+          HOST_PORT="$6"
+          CONTAINER_PORT="$7"
+          REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          IMAGE_URI="${REGISTRY}/${ECR_REPOSITORY}"
+
+          # Login to ECR using the EC2 IAM role
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | sudo docker login --username AWS --password-stdin "$REGISTRY"
+
+          sudo docker pull "$IMAGE_URI:$IMAGE_TAG"
+          sudo docker rm -f "$CONTAINER_NAME" || true
+          sudo docker run -d \
+            --name "$CONTAINER_NAME" \
+            --restart unless-stopped \
+            -p "$HOST_PORT:$CONTAINER_PORT" \
+            "$IMAGE_URI:$IMAGE_TAG"
+          sudo docker ps
+          REMOTE
+
+      - name: Deployment Completed
+        run: echo "DryChilli frontend deployed successfully!"
