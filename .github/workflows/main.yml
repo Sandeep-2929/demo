@@ -1,111 +1,30 @@
 
-name: Demo Docker CI-CD
+name: GitHub OIDC Test
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
-  workflow_dispatch:
 
 permissions:
   id-token: write
   contents: read
 
-env:
-  AWS_REGION: us-east-1
-  ECR_REPOSITORY: demo
-
 jobs:
-  build-and-deploy:
+  oidc-test:
     runs-on: ubuntu-latest
 
     steps:
-
-      # 1. Checkout source code
-      - name: Checkout Code
+      - name: Checkout
         uses: actions/checkout@v4
 
-      # 2. Authenticate with AWS using OIDC
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: arn:aws:iam::977133950924:role/GitHub-Demo-OIDC-Role
           aws-region: us-east-1
           audience: sts.amazonaws.com
 
-      # 3. Verify AWS connection
       - name: Verify AWS Identity
-        run: |
-          aws sts get-caller-identity
-
-      # 4. Login to Amazon ECR
-      - name: Login to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      # 5. Build Docker image
-      - name: Build Docker Image
-        run: |
-          docker build -t $ECR_REPOSITORY:${{ github.sha }} .
-
-      # 6. Tag Docker image
-      - name: Tag Docker Image
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-        run: |
-          docker tag \
-            $ECR_REPOSITORY:${{ github.sha }} \
-            $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
-
-      # 7. Push image to ECR
-      - name: Push Docker Image
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-        run: |
-          docker push \
-            $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
-
-      # 8. Deploy to EC2
-      - name: Deploy to EC2
-        uses: appleboy/ssh-action@v1.2.0
-        env:
-          AWS_REGION: us-east-1
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          ECR_REPOSITORY: demo
-          IMAGE_TAG: ${{ github.sha }}
-
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USER }}
-          key: ${{ secrets.EC2_SSH_KEY }}
-          envs: AWS_REGION,ECR_REGISTRY,ECR_REPOSITORY,IMAGE_TAG
-
-          script: |
-            set -e
-
-            # Login to ECR
-            aws ecr get-login-password \
-              --region "$AWS_REGION" | \
-              sudo docker login \
-              --username AWS \
-              --password-stdin "$ECR_REGISTRY"
-
-            # Pull latest image
-            sudo docker pull \
-              "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-
-            # Stop old container
-            sudo docker stop demo-container || true
-
-            # Remove old container
-            sudo docker rm demo-container || true
-
-            # Run new container
-            sudo docker run -d \
-              --name demo-container \
-              --restart unless-stopped \
-              -p 4000:4000 \
-              "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-
-            # Verify deployment
-            sudo docker ps
+        run: aws sts get-caller-identity
